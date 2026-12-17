@@ -52,6 +52,10 @@ class BotService : Service() {
         @Volatile
         var isRunning = false
 
+        // Set by whatever is about to shut this service down, so onDestroy() can name it. Each run starts with it cleared.
+        @Volatile
+        var stopSource: StopSource? = null
+
         /**
          * Interrupt the bot thread if it's running. Used by ScreenStateReceiver when device goes to sleep.
          * Note: Gestures should be disabled BEFORE calling this method.
@@ -124,6 +128,7 @@ class BotService : Service() {
         // Drop the last run's report so a run that dies without cleanup never shows an old result.
         runReportSent.set(false)
         RunReport.clear(myContext.filesDir)
+        stopSource = null
 
         isRunning = true
         floatingOverlayButton.setRunningState(true)
@@ -155,6 +160,10 @@ class BotService : Service() {
 
         // Reset the save check flag and start the timer for the MessageLog.
         MessageLog.start()
+
+        // Say so when the last run never got to clean up, since it could not log that itself.
+        UnfinishedRun.describe(myContext)?.let { MessageLog.w(tag, "[STOP] $it.") }
+        UnfinishedRun.begin(myContext)
 
         // Start a fresh set of numbered debug images for this run.
         DebugCapture.start(myContext, MessageLog.debugMode)
@@ -220,11 +229,20 @@ class BotService : Service() {
      */
     private fun stopBot() {
         if (!isRunning || !isBotThreadInitialized()) return
-        Log.d(tag, "Overlay button was pressed while process was running. Interrupting the process now...")
-        // Set the outcome before interrupting, since the first outcome of a run wins.
-        BotStatus.setOutcome(BotStatus.Outcome.STOPPED_BY_USER, "You stopped the bot")
+        recordStop(StopSource.OVERLAY_BUTTON)
         thread.interrupt()
         performCleanUp()
+    }
+
+    /**
+     * Logs what asked for the stop and records it as the run's outcome. Call it before interrupting, since the first outcome of a run wins and the
+     * cleanup saves the log.
+     *
+     * @param source What asked for the stop.
+     */
+    private fun recordStop(source: StopSource) {
+        MessageLog.i(tag, "[STOP] ${source.reason}.")
+        BotStatus.setOutcome(BotStatus.Outcome.STOPPED_BY_USER, source.reason)
     }
 
     /**
@@ -241,8 +259,7 @@ class BotService : Service() {
         if (::floatingOverlayButton.isInitialized) floatingOverlayButton.cleanup()
 
         if (isRunning && isBotThreadInitialized()) {
-            Log.d(tag, "Interrupting the bot thread now from the dismiss overlay...")
-            BotStatus.setOutcome(BotStatus.Outcome.STOPPED_BY_USER, "You stopped the bot")
+            recordStop(StopSource.OVERLAY_DISMISSED)
             thread.interrupt()
             performCleanUp()
         }
@@ -324,8 +341,7 @@ class BotService : Service() {
         // A run must not outlive this service. Otherwise the bot thread keeps tapping with no overlay or notification left to stop it.
         if (isRunning) {
             Log.d(tag, "BotService is being destroyed in the middle of a run. Stopping the run now.")
-            // This is the notification's Stop path, so the user asked for it. Set it before interrupting, since the first outcome of a run wins.
-            BotStatus.setOutcome(BotStatus.Outcome.STOPPED_BY_USER, "You stopped the bot")
+            recordStop(stopSource ?: StopSource.CAPTURE_ENDED)
             MyAccessibilityService.disableGestures()
             interruptBotThread()
             performCleanUp()
@@ -352,6 +368,7 @@ class BotService : Service() {
         if (!skipNotificationUpdate) {
             Log.d(tag, "BotService for $appName is now stopped and executing cleanup now...")
             isRunning = false
+            UnfinishedRun.end(myContext)
 
             // Save the message log and reset MessageLog.
             val logFile = MessageLog.saveLogToFile(myContext)

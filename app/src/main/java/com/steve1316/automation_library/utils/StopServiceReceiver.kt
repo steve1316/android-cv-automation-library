@@ -11,6 +11,7 @@ import android.content.Intent
  */
 class StopServiceReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
+        BotService.stopSource = StopSource.NOTIFICATION
         val service = Intent(context, MediaProjectionService::class.java)
         context.stopService(service)
     }
