@@ -1,0 +1,39 @@
+name: Release
+
+# Publishes a release once main holds a version that has none yet. A push that leaves the version alone does nothing.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# One release at a time, so two quick merges never race to publish the same version.
+concurrency:
+  group: release
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    # A manual run on any other branch would tag unmerged code.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Publish the release if this version has none
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -nE 's/^app-versionName = "([0-9]+\.[0-9]+\.[0-9]+)".*/\1/p' gradle/libs.versions.toml)
+          if [ -z "$version" ]; then
+            echo "::error::No app-versionName like 1.2.3 in gradle/libs.versions.toml."
+            exit 1
+          fi
+          if gh release view "$version" > /dev/null 2>&1; then
+            echo "$version is already released, so there is nothing to do."
+            exit 0
+          fi
+          gh release create "$version" --target "$GITHUB_SHA" --title "$version" --generate-notes
