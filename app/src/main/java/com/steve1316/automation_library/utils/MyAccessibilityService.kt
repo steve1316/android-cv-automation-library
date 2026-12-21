@@ -9,7 +9,6 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.res.Resources
-import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Path
 import android.os.Build
@@ -17,6 +16,7 @@ import android.os.Bundle
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import com.steve1316.automation_library.R
@@ -34,6 +34,9 @@ class MyAccessibilityService : AccessibilityService() {
 
     // The service is its own context, so this is usable before onServiceConnected() runs, e.g. in onDestroy() after an early stop.
     private val myContext: Context get() = this
+
+    /** The width and height of each template image tapped so far, keyed by image name. */
+    private val templateSizes = mutableMapOf<String, Pair<Int, Int>>()
 
     /** Packages of the enabled keyboards, read once. A keyboard opening over the game never pauses the run. */
     private val inputMethodPackages: Set<String> by lazy {
@@ -213,13 +216,20 @@ class MyAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Reads the package of the window that has input focus.
+     * Reads the package of the window that has input focus. The active window can point at a popup that already closed, such as the Play Games
+     * sign-in banner, so an unreadable one falls back to the topmost app window on screen.
      *
      * @return The package name, or null when it cannot be read.
      */
     private fun activeWindowPackage(): String? =
         try {
             rootInActiveWindow?.packageName?.toString()
+                ?: windows
+                    .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+                    .maxByOrNull { it.layer }
+                    ?.root
+                    ?.packageName
+                    ?.toString()
         } catch (_: Exception) {
             null
         }
@@ -252,31 +262,32 @@ class MyAccessibilityService : AccessibilityService() {
      * @return Pair of integers that represent the newly randomized tap location.
      */
     private fun randomizeTapLocation(x: Double, y: Double, imageName: String? = null): Pair<Int, Int> {
-        // Get the Bitmap from the template image file inside the specified folder.
-        val templateBitmap: Bitmap
-
         if (imageName == null) {
             return Pair(x.toInt(), y.toInt())
         }
 
+        // A template's size never changes, so it is read once. Repeated taps on the same image skip the asset read.
         val dimensions: Pair<Int, Int> =
-            try {
-                val newImageSubFolder =
-                    if (SharedData.templateSubfolderPathName.last() != '/') {
-                        "${SharedData.templateSubfolderPathName}/"
-                    } else {
-                        SharedData.templateSubfolderPathName
-                    }
+            templateSizes.getOrPut(imageName) {
+                try {
+                    val newImageSubFolder =
+                        if (SharedData.templateSubfolderPathName.last() != '/') {
+                            "${SharedData.templateSubfolderPathName}/"
+                        } else {
+                            SharedData.templateSubfolderPathName
+                        }
 
-                myContext.assets?.open("$newImageSubFolder$imageName.${SharedData.templateImageExt}").use { inputStream ->
-                    // Get the Bitmap from the template image file and then start matching.
-                    templateBitmap = BitmapFactory.decodeStream(inputStream)
+                    // Only the bounds are decoded, which skips the pixel buffer.
+                    val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    myContext.assets?.open("$newImageSubFolder$imageName.${SharedData.templateImageExt}").use { inputStream ->
+                        BitmapFactory.decodeStream(inputStream, null, options)
+                    }
+                    Pair(options.outWidth, options.outHeight)
+                } catch (e: FileNotFoundException) {
+                    Log.e(tag, "Cannot find the image asset file: $e")
+                    Log.e(tag, "Using a region of 25x25 as a fallback in order to proceed with tap location randomization.")
+                    Pair(25, 25)
                 }
-                Pair(templateBitmap.width, templateBitmap.height)
-            } catch (e: FileNotFoundException) {
-                Log.e(tag, "Cannot find the image asset file: $e")
-                Log.e(tag, "Using a region of 25x25 as a fallback in order to proceed with tap location randomization.")
-                Pair(25, 25)
             }
 
         val width = dimensions.first
@@ -309,6 +320,32 @@ class MyAccessibilityService : AccessibilityService() {
     }
 
     /**
+     * Sends one tap or long press at a randomized point within the image. A tap holds for a short random time like a finger, not an instant.
+     *
+     * @param x The x coordinate of the point.
+     * @param y The y coordinate of the point.
+     * @param imageName The file name of the image, used to randomize the point within its dimensions. Null taps the exact point.
+     * @param longPress Whether to long press.
+     * @param pressDuration How long to hold a long press in seconds.
+     * @returns True if the gesture was dispatched.
+     */
+    private fun dispatchTap(x: Double, y: Double, imageName: String?, longPress: Boolean, pressDuration: Double): Boolean {
+        val (newX, newY) = randomizeTapLocation(x, y, imageName)
+        val imageNameString: String = imageName ?: "NULL"
+        val durationMs = if (longPress) (pressDuration * 1000).toLong() else TapTiming.pressMs()
+        Log.d(tag, "${if (longPress) "Long pressing" else "Tapping"} $newX, $newY for image: $imageNameString for $durationMs ms")
+
+        val tapPath = Path().apply { moveTo(newX.toFloat(), newY.toFloat()) }
+        val stroke =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                GestureDescription.StrokeDescription(tapPath, 0, durationMs, false)
+            } else {
+                GestureDescription.StrokeDescription(tapPath, 0, durationMs)
+            }
+        return dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+    }
+
+    /**
      * Creates a tap gesture on the specified point on the screen.
      *
      * @param x The x coordinate of the point.
@@ -337,50 +374,14 @@ class MyAccessibilityService : AccessibilityService() {
             throw InterruptedException("Thread was interrupted.")
         }
 
-        // Randomize the tapping location.
-        val (newX, newY) = randomizeTapLocation(x, y, imageName)
-        val imageNameString: String = imageName ?: "NULL"
-        if (longPress) {
-            Log.d(tag, "Long pressing $newX, $newY for image: $imageNameString for $pressDuration seconds")
-        } else {
-            Log.d(tag, "Tapping $newX, $newY for image: $imageNameString")
-        }
+        val dispatchResult = dispatchTap(x, y, imageName, longPress, pressDuration)
+        val longPressMs = (pressDuration * 1000).toLong()
 
-        // Construct the tap gesture.
-        val tapPath =
-            Path().apply {
-                moveTo(newX.toFloat(), newY.toFloat())
-            }
+        for (extraTap in 1 until taps) {
+            // A finger lifts and lands again a moment later at a slightly different spot, so each extra tap waits a random gap and picks a new point.
+            // A long press waits for its full duration instead, since a new gesture would cut it short.
+            Thread.sleep(if (longPress) longPressMs else TapTiming.gapMs())
 
-        val gesture: GestureDescription =
-            if (longPress) {
-                // Long press for the specified duration.
-                val durationMs = (pressDuration * 1000).toLong()
-                GestureDescription.Builder().apply {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        addStroke(GestureDescription.StrokeDescription(tapPath, 0, durationMs, false))
-                    } else {
-                        addStroke(GestureDescription.StrokeDescription(tapPath, 0, durationMs))
-                    }
-                }.build()
-            } else {
-                GestureDescription.Builder().apply {
-                    addStroke(GestureDescription.StrokeDescription(tapPath, 0, 1))
-                }.build()
-            }
-
-        val dispatchResult = dispatchGesture(gesture, null, null)
-		
-        // Wait for the gesture to complete. For long press, wait for the full duration.
-        if (longPress) {
-            pressDuration.wait()
-        } else {
-            0.10.wait()
-        }
-		
-        var tries = taps - 1
-
-        while (tries > 0) {
             // Check interruption and a pending pause before each additional tap.
             checkInterruption()
             BotHold.checkpoint()
@@ -389,17 +390,11 @@ class MyAccessibilityService : AccessibilityService() {
                 break
             }
 
-            dispatchGesture(gesture, null, null)
-			
-            // Wait for the gesture to complete. For long press, wait for the full duration.
-            if (longPress) {
-                pressDuration.wait()
-            } else {
-                0.10.wait()
-            }
-
-            tries -= 1
+            dispatchTap(x, y, imageName, longPress, pressDuration)
         }
+
+        // Wait for the last gesture to complete. For long press, wait for the full duration.
+        Thread.sleep(if (longPress) longPressMs else TapTiming.SETTLE_MS)
 
         return dispatchResult
     }
