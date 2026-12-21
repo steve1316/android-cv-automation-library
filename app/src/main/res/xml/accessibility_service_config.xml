@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="utf-8" ?>
 
 <!--Configuration for what the Accessibility Service is allowed to do. The flags "canPerformGestures" and "canRetrieveWindowContent" are critical
-to the operations performed by the bot.-->
+to the operations performed by the bot. The flag "flagRetrieveInteractiveWindows" lets the foreground check list the windows on screen.-->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
     android:accessibilityEventTypes="typeAllMask"
     android:accessibilityFeedbackType="feedbackSpoken"
-    android:accessibilityFlags="flagDefault"
+    android:accessibilityFlags="flagDefault|flagRetrieveInteractiveWindows"
     android:canPerformGestures="true"
     android:canRetrieveWindowContent="true"
     android:description="@string/accessibility_service_description"

@@ -16,6 +16,7 @@ import android.os.Bundle
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import com.steve1316.automation_library.R
@@ -215,13 +216,20 @@ class MyAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Reads the package of the window that has input focus.
+     * Reads the package of the window that has input focus. The active window can point at a popup that already closed, such as the Play Games
+     * sign-in banner, so an unreadable one falls back to the topmost app window on screen.
      *
      * @return The package name, or null when it cannot be read.
      */
     private fun activeWindowPackage(): String? =
         try {
             rootInActiveWindow?.packageName?.toString()
+                ?: windows
+                    .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+                    .maxByOrNull { it.layer }
+                    ?.root
+                    ?.packageName
+                    ?.toString()
         } catch (_: Exception) {
             null
         }
